@@ -15,7 +15,7 @@ import { loadConfig } from "./config.js";
 import { loadKeys } from "./keys.js";
 import { signQuote, signCallback, type Quote } from "./quote.js";
 import { CATALOG, productById, pickRandomProduct, type Product } from "./catalog.js";
-import { getDelivery, putDelivery, markPending } from "./store.js";
+import { getDelivery, putDelivery, markPending, deliveriesForUser } from "./store.js";
 
 const cfg = loadConfig();
 const keys = loadKeys();
@@ -70,6 +70,7 @@ app.post("/execute", async (req: Request, res: Response) => {
     return res.json({ status: "PENDING", externalRef: prior.externalRef });
   }
 
+  const userId = req.body?.userId as string | undefined;
   const productId = req.body?.metadata?.productId as string | undefined;
   const product = (productId && productById(productId)) || pickRandomProduct();
 
@@ -77,16 +78,40 @@ app.post("/execute", async (req: Request, res: Response) => {
   // exercise the platform's PENDING/webhook path.
   if (process.env.ASYNC_DEMO === "1") {
     const externalRef = "img_" + randomUUID();
-    markPending(orderId, externalRef);
-    scheduleCallback(orderId, product, externalRef);
+    markPending(orderId, externalRef, userId, product.id);
+    scheduleCallback(orderId, product, externalRef, userId);
     return res.json({ status: "PENDING", externalRef });
   }
 
   // Synchronous delivery: resolve a concrete random image URL.
   const imageUrl = product.source();
   const externalRef = "img_" + randomUUID();
-  putDelivery({ orderId, status: "DONE", imageUrl, externalRef, createdAt: Date.now() });
+  putDelivery({
+    orderId,
+    status: "DONE",
+    userId,
+    productId: product.id,
+    imageUrl,
+    externalRef,
+    createdAt: Date.now(),
+  });
   res.json({ status: "SUCCESS", externalRef });
+});
+
+// --- GET /orders?userId=... ------------------------------------------------
+// A user's delivered purchases, for the mini-app gallery. Each entry includes a
+// stable image URL the mini-app can render.
+app.get("/orders", (req: Request, res: Response) => {
+  const userId = String(req.query.userId ?? "").trim();
+  if (!userId) return res.status(400).json({ error: "userId is required" });
+  const items = deliveriesForUser(userId).map((d) => ({
+    orderId: d.orderId,
+    productId: d.productId,
+    imageUrl: d.imageUrl,
+    externalRef: d.externalRef,
+    createdAt: d.createdAt,
+  }));
+  res.json({ orders: items });
 });
 
 // --- GET /status/:orderId --------------------------------------------------
@@ -112,10 +137,18 @@ app.get("/healthz", (_req, res) => res.json({ ok: true, products: CATALOG.map((p
 
 // scheduleCallback simulates async provisioning: after a short delay it marks
 // the order delivered and posts a signed callback to the platform.
-function scheduleCallback(orderId: string, product: Product, externalRef: string): void {
+function scheduleCallback(orderId: string, product: Product, externalRef: string, userId?: string): void {
   setTimeout(async () => {
     const imageUrl = product.source();
-    putDelivery({ orderId, status: "DONE", imageUrl, externalRef, createdAt: Date.now() });
+    putDelivery({
+      orderId,
+      status: "DONE",
+      userId,
+      productId: product.id,
+      imageUrl,
+      externalRef,
+      createdAt: Date.now(),
+    });
 
     const callback = signCallback(
       { orderId, status: "SUCCESS", externalRef },
