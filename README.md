@@ -33,7 +33,26 @@ in Go.
 
 Products: `cat`, `cat-says`, `photo` (see [`src/catalog.ts`](src/catalog.ts)).
 
-## Quick start
+## One-command demo
+
+With the platform repo as a sibling (`../constructor`) and Docker running:
+
+```bash
+npm install
+bash demo/run.sh
+```
+
+It starts Postgres, the platform (real HTTP executor) and this service,
+registers the service, buys a random image through the saga, prints the order
+(`COMPLETED`, with fee/net), and opens the delivered image in your browser.
+Press Ctrl+C to stop everything. Logs land in `demo/.logs/`.
+
+The `demo/` folder also has small helpers you can use by hand:
+`npx tsx demo/device.ts jwt u_42 admin` (mint a token),
+`... pubkey` (the demo device key), `... pay <serviceId>` (turn a service quote
+on stdin into a signed `/pay` body).
+
+## Quick start (manual)
 
 ```bash
 npm install

@@ -5,3 +5,5 @@ dist/
 keys/
 *.log
 .DS_Store
+demo/.logs/
+demo/keys/
