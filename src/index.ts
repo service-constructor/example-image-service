@@ -13,12 +13,15 @@ import { randomUUID } from "node:crypto";
 
 import { loadConfig } from "./config.js";
 import { loadKeys } from "./keys.js";
+import { loadEncKeys, decryptUserId } from "./enckeys.js";
 import { signQuote, signCallback, type Quote } from "./quote.js";
 import { CATALOG, productById, pickRandomProduct, type Product } from "./catalog.js";
 import { getDelivery, putDelivery, markPending, deliveriesForUser } from "./store.js";
 
 const cfg = loadConfig();
 const keys = loadKeys();
+// X25519 keypair for the encrypted user-context flow; generated on first run.
+const encKeys = await loadEncKeys();
 const app = express();
 app.use(express.json());
 
@@ -133,7 +136,26 @@ app.get("/orders/:orderId/image", (req: Request, res: Response) => {
   res.redirect(d.imageUrl);
 });
 
-app.get("/healthz", (_req, res) => res.json({ ok: true, products: CATALOG.map((p) => p.id) }));
+app.get("/healthz", (_req, res) =>
+  res.json({ ok: true, products: CATALOG.map((p) => p.id), encryptionPublicKey: encKeys.publicKeyB64 }),
+);
+
+// --- POST /decrypt-user ----------------------------------------------------
+// The mini-app's frontend receives an encrypted user id from the wallet shell
+// (sealed to THIS service's public key) and posts it here. Only the service can
+// decrypt it, so the returned userId is trustworthy — it cannot be forged or
+// read by anyone between the shell and this backend.
+app.post("/decrypt-user", async (req: Request, res: Response) => {
+  const enc = req.body?.encUserId as string | undefined;
+  if (!enc) return res.status(400).json({ error: "encUserId is required" });
+  try {
+    const userId = await decryptUserId(encKeys, enc);
+    res.json({ userId });
+  } catch {
+    // A forged/tampered ciphertext (or one sealed to another key) fails to open.
+    res.status(400).json({ error: "invalid encrypted user id" });
+  }
+});
 
 // scheduleCallback simulates async provisioning: after a short delay it marks
 // the order delivered and posts a signed callback to the platform.
