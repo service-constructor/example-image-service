@@ -16,7 +16,8 @@ import { loadKeys } from "./keys.js";
 import { loadEncKeys, decryptUserId } from "./enckeys.js";
 import { signQuote, signCallback, type Quote } from "./quote.js";
 import { CATALOG, productById, pickRandomProduct, type Product } from "./catalog.js";
-import { getDelivery, putDelivery, markPending, deliveriesForUser } from "./store.js";
+import { getDelivery, putDelivery, markPending, bumpAttempts, deliveriesForUser } from "./store.js";
+import { SCENARIOS, resolveScenario, DEFAULT_SCENARIO } from "./scenarios.js";
 
 const cfg = loadConfig();
 const keys = loadKeys();
@@ -41,6 +42,10 @@ app.post("/quote", (req: Request, res: Response) => {
     : pickRandomProduct();
   if (!product) return res.status(400).json({ error: "unknown productId" });
 
+  // The mini-app picks a saga demo scenario; it rides in the quote metadata and
+  // the platform echoes it back to /execute so we can drive every saga path.
+  const scenario = resolveScenario(req.body?.scenario);
+
   const base: Omit<Quote, "sig" | "kid"> = {
     version: 1,
     serviceId: cfg.serviceId,
@@ -48,8 +53,8 @@ app.post("/quote", (req: Request, res: Response) => {
     amount: product.price,
     currencyId: product.currencyId,
     acceptedCurrencyIds: cfg.acceptedCurrencyIds,
-    description: product.title,
-    metadata: { productId: product.id },
+    description: `${product.title} · ${scenario.title}`,
+    metadata: { productId: product.id, scenario: scenario.id },
     nonce: randomUUID(),
     exp: Math.floor(Date.now() / 1000) + cfg.quoteTtlSeconds,
   };
@@ -64,7 +69,8 @@ app.post("/execute", async (req: Request, res: Response) => {
   const orderId = String(req.body?.orderId ?? "").trim();
   if (!orderId) return res.status(400).json({ status: "FAILED", reason: "missing orderId" });
 
-  // Idempotency: already delivered?
+  // Idempotency: an already-resolved order returns its verdict without re-doing
+  // work. PENDING is re-reported so the platform keeps waiting for the webhook.
   const prior = getDelivery(orderId);
   if (prior && prior.status === "DONE") {
     return res.json({ status: "SUCCESS", externalRef: prior.externalRef });
@@ -74,31 +80,72 @@ app.post("/execute", async (req: Request, res: Response) => {
   }
 
   const userId = req.body?.userId as string | undefined;
-  const productId = req.body?.metadata?.productId as string | undefined;
+  const meta = (req.body?.metadata ?? {}) as Record<string, string>;
+  const productId = meta.productId;
   const product = (productId && productById(productId)) || pickRandomProduct();
-
-  // ASYNC_DEMO=1 parks the order and finalizes it later via callback, to
-  // exercise the platform's PENDING/webhook path.
-  if (process.env.ASYNC_DEMO === "1") {
-    const externalRef = "img_" + randomUUID();
-    markPending(orderId, externalRef, userId, product.id);
-    scheduleCallback(orderId, product, externalRef, userId);
-    return res.json({ status: "PENDING", externalRef });
-  }
-
-  // Synchronous delivery: resolve a concrete random image URL.
-  const imageUrl = product.source();
+  const scenario = resolveScenario(meta.scenario);
   const externalRef = "img_" + randomUUID();
+
+  switch (scenario.kind) {
+    case "sync": {
+      if (scenario.verdict === "FAILED") {
+        putDelivery({ orderId, status: "NOT_DONE", userId, productId: product.id, externalRef, scenario: scenario.id, createdAt: Date.now() });
+        return res.json({ status: "FAILED", reason: "scenario: sync failure" });
+      }
+      deliverNow(orderId, product, userId, externalRef, scenario.id);
+      return res.json({ status: "SUCCESS", externalRef });
+    }
+
+    case "retry": {
+      // Fail the first failAttempts calls with 503 so the platform's HTTP
+      // executor retries with backoff. retry-exhausted (Infinity) never succeeds
+      // and the executor eventually gives up -> platform compensates (refund).
+      const attempt = bumpAttempts(orderId, scenario.id);
+      const failUntil = scenario.failAttempts ?? 0;
+      if (attempt <= failUntil) {
+        return res.status(503).json({ status: "FAILED", reason: `scenario: retry (attempt ${attempt})` });
+      }
+      deliverNow(orderId, product, userId, externalRef, scenario.id);
+      return res.json({ status: "SUCCESS", externalRef });
+    }
+
+    case "async-callback": {
+      // Park PENDING, then finalize via a signed webhook (success or fail).
+      markPending(orderId, externalRef, userId, product.id, scenario.id);
+      scheduleCallback(orderId, product, externalRef, userId, scenario.verdict);
+      return res.json({ status: "PENDING", externalRef });
+    }
+
+    case "async-reconcile": {
+      // Park PENDING and send NO webhook. The order resolves only when the
+      // reconciler queries /status, which reports scenario.reconcileStatus.
+      markPending(orderId, externalRef, userId, product.id, scenario.id);
+      return res.json({ status: "PENDING", externalRef });
+    }
+  }
+});
+
+// deliverNow records a successful delivery with a concrete image URL.
+function deliverNow(orderId: string, product: Product, userId: string | undefined, externalRef: string, scenario: string): void {
   putDelivery({
     orderId,
     status: "DONE",
     userId,
     productId: product.id,
-    imageUrl,
+    imageUrl: product.source(),
     externalRef,
+    scenario,
     createdAt: Date.now(),
   });
-  res.json({ status: "SUCCESS", externalRef });
+}
+
+// --- GET /scenarios --------------------------------------------------------
+// The mini-app fetches the scenario catalog to render its picker.
+app.get("/scenarios", (_req, res) => {
+  res.json({
+    scenarios: Object.values(SCENARIOS).map((s) => ({ id: s.id, title: s.title })),
+    default: DEFAULT_SCENARIO,
+  });
 });
 
 // --- GET /orders?userId=... ------------------------------------------------
@@ -123,6 +170,20 @@ app.get("/orders", (req: Request, res: Response) => {
 app.get("/status/:orderId", (req: Request, res: Response) => {
   const d = getDelivery(req.params.orderId);
   if (!d) return res.json({ status: "NOT_DONE" });
+
+  // For async-reconcile scenarios the order sits PENDING with no webhook; the
+  // reconciler drives the outcome purely from what /status reports here.
+  if (d.status === "PENDING" && d.scenario) {
+    const scenario = resolveScenario(d.scenario);
+    if (scenario.kind === "async-reconcile" && scenario.reconcileStatus) {
+      // A DONE reconcile also delivers the image so the gallery shows it.
+      if (scenario.reconcileStatus === "DONE" && !d.imageUrl) {
+        const product = (d.productId && productById(d.productId)) || pickRandomProduct();
+        deliverNow(d.orderId, product, d.userId, d.externalRef ?? "img_reconciled", d.scenario);
+      }
+      return res.json({ status: scenario.reconcileStatus, externalRef: d.externalRef });
+    }
+  }
   res.json({ status: d.status, externalRef: d.externalRef, imageUrl: d.imageUrl });
 });
 
@@ -157,23 +218,25 @@ app.post("/decrypt-user", async (req: Request, res: Response) => {
   }
 });
 
-// scheduleCallback simulates async provisioning: after a short delay it marks
-// the order delivered and posts a signed callback to the platform.
-function scheduleCallback(orderId: string, product: Product, externalRef: string, userId?: string): void {
+// scheduleCallback simulates async provisioning: after a short delay it resolves
+// the order (delivering the image on success) and posts a SIGNED callback to the
+// platform with the scenario's verdict (SUCCESS or FAILED).
+function scheduleCallback(
+  orderId: string,
+  product: Product,
+  externalRef: string,
+  userId: string | undefined,
+  verdict: "SUCCESS" | "FAILED",
+): void {
   setTimeout(async () => {
-    const imageUrl = product.source();
-    putDelivery({
-      orderId,
-      status: "DONE",
-      userId,
-      productId: product.id,
-      imageUrl,
-      externalRef,
-      createdAt: Date.now(),
-    });
+    if (verdict === "SUCCESS") {
+      deliverNow(orderId, product, userId, externalRef, "async-success");
+    } else {
+      putDelivery({ orderId, status: "NOT_DONE", userId, productId: product.id, externalRef, scenario: "async-fail", createdAt: Date.now() });
+    }
 
     const callback = signCallback(
-      { orderId, status: "SUCCESS", externalRef },
+      { orderId, status: verdict, externalRef },
       keys.privateKey,
       keys.kid,
     );
@@ -183,7 +246,7 @@ function scheduleCallback(orderId: string, product: Product, externalRef: string
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(callback),
       });
-      console.log(`[callback] order=${orderId} platform responded ${r.status}`);
+      console.log(`[callback] order=${orderId} verdict=${verdict} platform responded ${r.status}`);
     } catch (err) {
       console.error(`[callback] order=${orderId} failed:`, err);
     }
